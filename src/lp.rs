@@ -83,12 +83,7 @@ impl Problem {
         self.solve_with(bound, false, false)
     }
 
-    pub(crate) fn solve_with(
-        &self,
-        bound: bool,
-        no_presolve: bool,
-        ipm: bool,
-    ) -> Result<Solution, Error> {
+    fn validate(&self) -> Result<(), Error> {
         let n = self.c.len();
         if self.lb.len() != n
             || self.ub.len() != n
@@ -111,8 +106,12 @@ impl Problem {
         {
             return Err("invalid linear program".into());
         }
+        Ok(())
+    }
+
+    fn row_problem(&self) -> RowProblem {
         let mut p = RowProblem::new();
-        let cols: Vec<_> = (0..n)
+        let cols: Vec<_> = (0..self.c.len())
             .map(|j| {
                 p.add_column_with_integrality(self.c[j], self.lb[j]..=self.ub[j], self.integer[j])
             })
@@ -136,6 +135,17 @@ impl Problem {
                 }
             }
         }
+        p
+    }
+
+    pub(crate) fn solve_with(
+        &self,
+        bound: bool,
+        no_presolve: bool,
+        ipm: bool,
+    ) -> Result<Solution, Error> {
+        self.validate()?;
+        let p = self.row_problem();
         let mut model = p
             .try_optimise(Sense::Minimise)
             .map_err(|e| Error::Solver(format!("model: {e:?}")))?;
@@ -241,34 +251,7 @@ pub(crate) fn price(p: &Problem, balances: &[usize]) -> Result<(Solution, Select
     price_with(p, balances, |d| d.solve(false))
 }
 
-fn price_with(
-    p: &Problem,
-    balances: &[usize],
-    face: impl FnOnce(&Problem) -> Result<Solution, Error>,
-) -> Result<(Solution, Selection), Error> {
-    let nt = balances.len();
-    let unique: std::collections::BTreeSet<_> = balances.iter().collect();
-    if nt == 0
-        || unique.len() != nt
-        || balances.iter().any(|&j| j >= p.be.len())
-        || p.integer.iter().any(|x| *x)
-    {
-        return Err(
-            "price selection needs distinct valid balance rows of a continuous program".into(),
-        );
-    }
-    let mut p = p.clone();
-    for j in 0..p.c.len() {
-        if p.lb[j].is_finite() {
-            p.row(vec![(j, -1.0)], -p.lb[j]);
-        }
-        if p.ub[j].is_finite() {
-            p.row(vec![(j, 1.0)], p.ub[j]);
-        }
-        p.lb[j] = f64::NEG_INFINITY;
-        p.ub[j] = f64::INFINITY;
-    }
-    let mut s = p.solve(false)?;
+fn dual_face(p: &Problem, balances: &[usize], z: f64) -> Problem {
     let (m, e, n) = (p.a.len(), p.ae.len(), p.c.len());
     let mut d = Problem::default();
     for j in 0..m + e {
@@ -299,8 +282,41 @@ fn price_with(
             .enumerate()
             .map(|(j, v)| (j, -v))
             .collect(),
-        ceiling(-s.z),
+        ceiling(-z),
     );
+    d
+}
+
+fn price_with(
+    p: &Problem,
+    balances: &[usize],
+    face: impl FnOnce(&Problem) -> Result<Solution, Error>,
+) -> Result<(Solution, Selection), Error> {
+    let nt = balances.len();
+    let unique: std::collections::BTreeSet<_> = balances.iter().collect();
+    if nt == 0
+        || unique.len() != nt
+        || balances.iter().any(|&j| j >= p.be.len())
+        || p.integer.iter().any(|x| *x)
+    {
+        return Err(
+            "price selection needs distinct valid balance rows of a continuous program".into(),
+        );
+    }
+    let mut p = p.clone();
+    for j in 0..p.c.len() {
+        if p.lb[j].is_finite() {
+            p.row(vec![(j, -1.0)], -p.lb[j]);
+        }
+        if p.ub[j].is_finite() {
+            p.row(vec![(j, 1.0)], p.ub[j]);
+        }
+        p.lb[j] = f64::NEG_INFINITY;
+        p.ub[j] = f64::INFINITY;
+    }
+    let mut s = p.solve(false)?;
+    let m = p.a.len();
+    let mut d = dual_face(&p, balances, s.z);
     let Ok(q) = face(&d) else {
         return Ok((s, Selection::Raw));
     };
